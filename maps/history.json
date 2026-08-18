@@ -1,0 +1,98 @@
+[
+  {
+    "timestamp": "2026-08-18T18:33:08",
+    "run_dir": "run_20260818_183308",
+    "inputs": {
+      "map": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/track_map.npy",
+      "meta": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/track_map_meta.npz"
+    },
+    "files": {
+      "raw_map": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/raw_map.png",
+      "cleaned_map_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/cleaned_map.png",
+      "cleaned_map_npy": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/cleaned_map.npy",
+      "centerline_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/centerline.png",
+      "comparison_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/comparison.png",
+      "reftrack_csv": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183308/reftrack.csv"
+    },
+    "stats": {
+      "size_cells": [
+        758,
+        600
+      ],
+      "resolution_m": 0.03,
+      "origin_m": [
+        -9.105341709322667,
+        -8.73850020484298
+      ],
+      "raw": {
+        "occupied": 13198,
+        "free": 55766,
+        "unknown": 385836
+      },
+      "cleaned": {
+        "road_px": 56221,
+        "wall_px": 3228,
+        "road_components": 1,
+        "holes": 1,
+        "car_width_m": 0.3,
+        "opening_radius_cells": 5
+      },
+      "centerline": {
+        "closed": true,
+        "points": 500,
+        "length_m": 29.746,
+        "half_width_min_m": 0.473,
+        "half_width_max_m": 1.235,
+        "ordering_jumps": 0
+      }
+    }
+  },
+  {
+    "timestamp": "2026-08-18T18:33:50",
+    "run_dir": "run_20260818_183350",
+    "inputs": {
+      "map": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/track_map.npy",
+      "meta": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/track_map_meta.npz"
+    },
+    "files": {
+      "raw_map": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/raw_map.png",
+      "cleaned_map_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/cleaned_map.png",
+      "cleaned_map_npy": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/cleaned_map.npy",
+      "centerline_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/centerline.png",
+      "comparison_png": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/comparison.png",
+      "reftrack_csv": "/Users/adityachoudhary/Documents/Coding/Racer/AutoDRIVE/ADSS Toolkit/autodrive_py/maps/run_20260818_183350/reftrack.csv"
+    },
+    "stats": {
+      "size_cells": [
+        758,
+        600
+      ],
+      "resolution_m": 0.03,
+      "origin_m": [
+        -9.105341709322667,
+        -8.73850020484298
+      ],
+      "raw": {
+        "occupied": 13198,
+        "free": 55766,
+        "unknown": 385836
+      },
+      "cleaned": {
+        "road_px": 56221,
+        "wall_px": 3228,
+        "road_components": 1,
+        "holes": 1,
+        "car_width_m": 0.3,
+        "opening_radius_cells": 5
+      },
+      "centerline": {
+        "closed": true,
+        "points": 500,
+        "length_m": 29.746,
+        "half_width_min_m": 0.473,
+        "half_width_max_m": 1.235,
+        "ordering_jumps": 0
+      }
+    }
+  }
+]
