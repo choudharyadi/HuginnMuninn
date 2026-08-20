@@ -6,9 +6,18 @@ from flask import Flask
 import autodrive
 import numpy as np
 import math
+import time
 import threading
 import queue
+import collections
 from PIL import Image
+
+# Live visualization (OpenCV). Guarded import: if OpenCV is missing, the
+# script still runs - only the live window is disabled.
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 # Initialize vehicle
 f1tenth_1 = autodrive.F1TENTH()
@@ -25,7 +34,7 @@ DEG_PER_RAY   = 0.25      # degrees per LIDAR ray
 CENTER_IDX    = 540       # ray index pointing straight ahead (0 deg)
 MAX_RANGE     = 10.0      # meters to use when a ray returns "inf"
 GAP_THRESHOLD = 0.6       # open space = rays farther than this (meters)
-STEER_GAIN    = 1.2     # radians -> normalized steering (-1..1)
+GAP_STEER_GAIN = 1.2     # radians -> normalized steering (-1..1)
 MAX_THROTTLE  = 0.65      # cruise speed (0..1)
 MIN_THROTTLE  = 0.12      # speed when an obstacle is near ahead
 SAFE_DIST     = 1.2       # slow down if nearest thing ahead is closer than this
@@ -96,6 +105,38 @@ YAW_IDX          = 2
 YAW_SIGN         = 1.0   # flip to -1 ONLY if the map comes out mirrored
 LIDAR_ANGLE_SIGN = 1.0   # flip to -1 ONLY if the map comes out mirrored
 
+# --------------------------------------------------------------------------
+# Raceline-following (pure pursuit) tuning knobs
+# --------------------------------------------------------------------------
+# Switch driving mode: True = follow the optimized raceline,
+#                      False = use the original follow-the-gap controller.
+USE_RACELINE = True
+
+RACELINE_PATH = 'my_track copy 6.raceline'   # CSV columns: x_m, y_m, vx_mps, psi_rad
+
+LOOKAHEAD      = 0.7   # meters ahead of the nearest point to aim at
+STEER_GAIN     = 2.0   # pure-pursuit steering gain (higher = turn harder)
+V_MAX          = 12   # car's TRUE top speed (m/s) at full throttle
+RACELINE_MAX_DIST = 6.0  # fall back to gap if nearest line point is farther
+STATUS_INTERVAL   = 0.5  # seconds between [PURSUIT] status prints
+
+# NOTE: YAW_SIGN (defined just above) is SHARED. It flips the sign of the
+# car's heading, so one flag fixes BOTH the map and the pursuit steering if
+# the yaw turns out to be mirrored.
+
+# --------------------------------------------------------------------------
+# Live visualization (OpenCV, drawn on the MAIN thread - macOS-safe)
+# --------------------------------------------------------------------------
+VIZ_ENABLED    = True       # show the live control window (set False to disable)
+VIZ_FPS        = 15         # redraw rate (Hz); raise for smoother, costs CPU
+VIZ_VIEW       = 5.0        # half of the visible window, in meters (zoom; a
+                            # 0.1 m tracking error is ~14 px at this zoom)
+VIZ_PX         = 720        # window size in pixels (square)
+VIZ_SHOW_LIDAR = True       # draw LIDAR hit rays from the car
+VIZ_MAX_RANGE  = 8.0        # don't draw LIDAR rays longer than this (m)
+VIZ_TRAIL_PTS  = 300        # how many recent car positions to draw as a trail
+VIZ_WINDOW     = 'AutoDRIVE - Live Control'
+
 # Slow-then-fast mapping phase
 MAP_LAPS            = 2   # laps at slow speed to build the map, then race
 LOOP_ENTER_RADIUS   = 0.5 # m from start = "crossed the start line"
@@ -115,6 +156,174 @@ def to_heading_rad(yaw):
     if abs(yaw) > math.tau + 0.5:
         yaw = math.radians(yaw)
     return yaw
+
+
+# --------------------------------------------------------------------------
+# Raceline loading (runs ONCE at startup, before any Bridge callback)
+# --------------------------------------------------------------------------
+def load_raceline(path):
+    """Load the raceline CSV (no header) into (xs, ys, target_speeds)."""
+    data = np.loadtxt(path, delimiter=',', ndmin=2)
+    return data[:, 0], data[:, 1], data[:, 2]
+
+REVERSE_RACELINE = True   # flip to False if it ever goes the wrong way again
+
+RACELINE_X, RACELINE_Y, RACELINE_V = load_raceline(RACELINE_PATH)
+if REVERSE_RACELINE:
+    RACELINE_X = RACELINE_X[::-1]
+    RACELINE_Y = RACELINE_Y[::-1]
+    RACELINE_V = RACELINE_V[::-1]
+RACELINE_N = len(RACELINE_X)
+print(f'[RACELINE] loaded {RACELINE_N} points (reversed={REVERSE_RACELINE})')
+print(f'[RACELINE] loaded {RACELINE_N} points from {RACELINE_PATH}')
+
+# Speed range of the raceline (used to color it slow = blue -> fast = red).
+_RACELINE_VMIN = float(RACELINE_V.min())
+_RACELINE_VMAX = float(RACELINE_V.max())
+
+
+def nearest_raceline_point(x, y):
+    """Index + distance (m) of the raceline point closest to the car."""
+    d2 = (RACELINE_X - x) ** 2 + (RACELINE_Y - y) ** 2
+    i = int(np.argmin(d2))
+    return i, float(np.sqrt(d2[i]))
+
+
+def raceline_lookahead_index(start_i):
+    """Walk forward from start_i, wrapping around the closed loop with modulo,
+    until LOOKAHEAD meters have been traveled; return that point's index."""
+    traveled = 0.0
+    j = start_i
+    for _ in range(RACELINE_N):                # at most one full lap
+        nxt = (j + 1) % RACELINE_N             # wrap around the closed loop
+        traveled += math.hypot(RACELINE_X[nxt] - RACELINE_X[j],
+                               RACELINE_Y[nxt] - RACELINE_Y[j])
+        j = nxt
+        if traveled >= LOOKAHEAD:
+            break
+    return j
+
+
+def follow_gap_control(safe):
+    """The ORIGINAL follow-the-gap controller, moved here unchanged so it stays
+    available as the default mode and the safety fallback."""
+    target_idx, gap_width = find_largest_gap(safe)
+
+    angle_deg = (target_idx - CENTER_IDX) * DEG_PER_RAY
+    angle_rad = np.deg2rad(angle_deg)
+    steering = float(np.clip(GAP_STEER_GAIN * angle_rad, -1.0, 1.0))
+
+    front_dist = float(np.min(safe[FWD_FAN[0]:FWD_FAN[1] + 1]))
+
+    if front_dist < SAFE_DIST:
+        throttle = MIN_THROTTLE
+    else:
+        width_scale = np.clip(gap_width / 120.0, 0.3, 1.0)
+        throttle = MAX_THROTTLE * float(width_scale)
+
+    return steering, throttle
+
+
+def pursuit_control(x, y, yaw):
+    """Pure pursuit: steer toward a point LOOKAHEAD meters down the raceline
+    and set the throttle from that point's target speed."""
+    nearest_i, _ = nearest_raceline_point(x, y)
+    target_i = raceline_lookahead_index(nearest_i)
+
+    tx, ty = RACELINE_X[target_i], RACELINE_Y[target_i]
+
+    # World-frame bearing from the car to the lookahead target.
+    angle_to_target = math.atan2(ty - y, tx - x)
+
+    # Car heading (radians), with the shared sign-correction flag applied.
+    heading = YAW_SIGN * to_heading_rad(yaw)
+
+    # sin(bearing error) > 0 when the target is left of the heading, < 0 when
+    # it is right -> positive steering turns the car left, negative turns right.
+    steering = float(np.clip(STEER_GAIN * math.sin(angle_to_target - heading),
+                             -1.0, 1.0))
+
+    # OPEN-LOOP throttle: scale the raceline's target speed by the car's top
+    # speed. Replace with a PID on actual speed later if velocity is exposed.
+    throttle = float(np.clip(RACELINE_V[target_i] / V_MAX, 0.0, 1.0))
+
+    return steering, throttle, target_i
+
+
+# Rate-limited status printing (one line per STATUS_INTERVAL seconds, not every
+# scan, so the terminal isn't spammed).
+_pursuit_state = {'last_print': 0.0, 'was_fallback': False}
+
+_avoid_state = {'avoiding': False}   # True when driving with follow-the-gap
+
+# ---------------------------------------------------------------------------
+# Actual-speed estimator
+# ---------------------------------------------------------------------------
+# AutoDRIVE does not expose a linear velocity, so we estimate speed by
+# finite-differencing the (drift-free) IPS position each tick, then low-pass
+# filtering it. SPEED_ALPHA = 1.0 -> raw difference (noisy); lower = smoother
+# but laggier.
+SPEED_ALPHA = 0.3
+_speed_est = {'t': None, 'v': 0.0, 'px': 0.0, 'py': 0.0}
+
+
+def estimate_speed(mx, my):
+    """Estimated forward speed (m/s) from the position delta per tick."""
+    now = time.time()
+    prev_t = _speed_est['t']
+    _speed_est['t'] = now
+    if prev_t is None:
+        _speed_est['px'], _speed_est['py'] = mx, my
+        return _speed_est['v']
+    dt = now - prev_t
+    if dt <= 0.0 or dt > 0.5:          # ignore stalls / gaps between ticks
+        _speed_est['px'], _speed_est['py'] = mx, my
+        return _speed_est['v']
+    v_new = math.hypot(mx - _speed_est['px'], my - _speed_est['py']) / dt
+    _speed_est['v'] = SPEED_ALPHA * v_new + (1.0 - SPEED_ALPHA) * _speed_est['v']
+    _speed_est['px'], _speed_est['py'] = mx, my
+    return _speed_est['v']
+
+
+# Live-visualization shared state: bridge() publishes a snapshot every tick,
+# the visualization thread reads the LATEST one (stale frames are dropped).
+_viz_lock = threading.Lock()
+_viz_state = {}
+
+# Driven-path trail: the last VIZ_TRAIL_PTS car positions, drawn so you can
+# SEE the disparity between where the car went and where the raceline is.
+_viz_trail = collections.deque(maxlen=VIZ_TRAIL_PTS)
+
+
+def viz_publish(mx, my, yaw, steering, throttle, nearest_i, target_i, avoiding,
+                scan, cte, v_act, v_err):
+    """Called from bridge() - one dict assignment under a lock, so it can
+    never delay the driving loop. Also appends the car position to the
+    driven-path trail."""
+    global _viz_state
+    _viz_trail.append((mx, my))
+    snapshot = dict(mx=mx, my=my, yaw=yaw, steering=steering, throttle=throttle,
+                    nearest_i=nearest_i, target_i=target_i, avoiding=avoiding,
+                    scan=scan, cte=cte, v_act=v_act, v_err=v_err,
+                    trail=list(_viz_trail))
+    with _viz_lock:
+        _viz_state = snapshot
+
+
+def print_pursuit_status(nearest_i, target_i, steering, throttle, cte, v_act, v_err):
+    now = time.time()
+    if now - _pursuit_state['last_print'] >= STATUS_INTERVAL:
+        _pursuit_state['last_print'] = now
+        print(f'[PURSUIT] nearest={nearest_i} target={target_i} '
+              f'cte={cte:.3f} m | v_act={v_act:.2f} v_tgt={RACELINE_V[target_i]:.2f} '
+              f'v_err={v_err:+.2f} m/s | steer={steering:+.2f} throttle={throttle:.2f}')
+
+
+def print_fallback_warning(nearest_d):
+    if not _pursuit_state['was_fallback']:
+        _pursuit_state['was_fallback'] = True
+        print(f'[PURSUIT] lost the raceline (nearest {nearest_d:.2f} m > '
+              f'{RACELINE_MAX_DIST} m) -> follow-the-gap')
 
 
 class OccupancyGrid:
@@ -363,29 +572,52 @@ def bridge(sid, data):
         # 2. Make distances safe to do math on (inf -> MAX_RANGE, then clip)
         safe = np.clip(np.where(np.isfinite(scan), scan, MAX_RANGE), 0.0, MAX_RANGE)
 
-        # 3. Pick the widest opening to drive into
-        target_idx, gap_width = find_largest_gap(safe)
-
-        # 4. Steering: aim at the center of that gap
-        angle_deg = (target_idx - CENTER_IDX) * DEG_PER_RAY
-        angle_rad = np.deg2rad(angle_deg)
-        steering = float(np.clip(STEER_GAIN * angle_rad, -1.0, 1.0))
-
-        # 5. Throttle: slow down if something is close ahead, or the gap is narrow
-        front_dist = float(np.min(safe[FWD_FAN[0]:FWD_FAN[1] + 1]))
-
-        if front_dist < SAFE_DIST:
-            throttle = MIN_THROTTLE
-        else:
-            # Narrow gap -> ease off; wide gap -> go fast
-            width_scale = np.clip(gap_width / 120.0, 0.3, 1.0)
-            throttle = MAX_THROTTLE * float(width_scale)
-
-        # 6. Phase-aware throttle. The controller above is untouched; we only
-        #    scale its final throttle during the slow mapping laps.
+        # 3. Current pose: ground-truth position (x = forward, y = left) and
+        #    yaw (radians) from the simulated IMU.
         mx = float(f1tenth_1.position[MAP_X_IDX])
         my = float(f1tenth_1.position[MAP_Y_IDX])
         yaw = float(f1tenth_1.orientation_euler_angles[YAW_IDX])
+
+        # 3b. Actual speed (estimated; AutoDRIVE exposes no linear velocity)
+        #     and the two errors shown on the HUD / status line:
+        #       cte   = cross-track position error (distance to the line)
+        #       v_err = target speed - actual speed
+        v_act = estimate_speed(mx, my)
+        cte = None
+        v_err = None
+
+        # 4. Start from the follow-the-gap controller (this is also the safety
+        #    fallback target if the car wanders off the raceline).
+        steering, throttle = follow_gap_control(safe)
+
+        # 5. Pure pursuit override. Only active when USE_RACELINE is True AND
+        #    the nearest raceline point is within RACELINE_MAX_DIST meters. If
+        #    the car is too far from the line, keep the gap controller so it
+        #    can steer back instead of driving off into space.
+        # 5b. Track which mode is active (for the HUD + fallback logging).
+        nearest_i = None
+        target_i = None
+        _avoid_state['avoiding'] = False
+        if USE_RACELINE:
+            nearest_i, nearest_d = nearest_raceline_point(mx, my)
+            cte = nearest_d
+            if nearest_d <= RACELINE_MAX_DIST:
+                if _pursuit_state['was_fallback']:
+                    _pursuit_state['was_fallback'] = False
+                    print('[PURSUIT] reacquired the raceline')
+                steering, throttle, target_i = pursuit_control(mx, my, yaw)
+                v_err = RACELINE_V[target_i] - v_act
+                print_pursuit_status(nearest_i, target_i, steering, throttle,
+                                     cte, v_act, v_err)
+            else:
+                _avoid_state['avoiding'] = True
+                print_fallback_warning(nearest_d)
+        else:
+            _avoid_state['avoiding'] = True
+
+        # 6. Phase-aware throttle. The controllers above are untouched; we only
+        #    scale the final throttle during the slow mapping laps. Set
+        #    MAP_LAPS = 0 to race at full speed from the very start.
         lap = update_lap_counter(mx, my)
         throttle = apply_phase_throttle(throttle, lap)
 
@@ -411,8 +643,185 @@ def bridge(sid, data):
         except queue.Full:
             pass  # worker is behind; drop this scan rather than delay control
 
+        # 9. Publish the latest state for the live visualization (if enabled).
+        #    One dict assignment under a lock - it can never delay driving.
+        if VIZ_ENABLED:
+            viz_publish(mx, my, yaw, steering, throttle, nearest_i, target_i,
+                        _avoid_state['avoiding'], scan.copy(), cte, v_act, v_err)
+
+
+# --------------------------------------------------------------------------
+# Live visualization (rendering + window loop)
+# --------------------------------------------------------------------------
+# Pre-built speed->color lookup table (BGR, slow = blue -> fast = red).
+_VIZ_CMAP = None
+if cv2 is not None:
+    _VIZ_CMAP = cv2.applyColorMap(
+        np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_JET)[:, 0, :]
+
+
+def _speed_bgr(v):
+    """BGR color for a raceline speed: slow = blue, fast = red."""
+    vmin, vmax = _RACELINE_VMIN, _RACELINE_VMAX
+    idx = int(np.clip((v - vmin) / (vmax - vmin + 1e-9) * 255.0, 0, 255))
+    return tuple(int(c) for c in _VIZ_CMAP[idx])
+
+
+def render_frame(st):
+    """Draw one VIZ_PX x VIZ_PX frame from the latest snapshot."""
+    img = np.full((VIZ_PX, VIZ_PX, 3), 15, dtype=np.uint8)   # dark background
+    mx, my = st['mx'], st['my']
+
+    def to_px(wx, wy):
+        """World (m) -> pixel. x = right on screen, y = up (left axis flips)."""
+        sx = int(VIZ_PX // 2 + (wx - mx) / VIZ_VIEW * (VIZ_PX // 2))
+        sy = int(VIZ_PX // 2 - (wy - my) / VIZ_VIEW * (VIZ_PX // 2))
+        return sx, sy
+
+    cx, cy = to_px(mx, my)
+
+    # --- 1. Raceline colored by target speed (redrawn each frame because the
+    #        view is car-centered) ------------------------------------------
+    sx = (VIZ_PX // 2 + (RACELINE_X - mx) / VIZ_VIEW * (VIZ_PX // 2)).astype(int)
+    sy = (VIZ_PX // 2 - (RACELINE_Y - my) / VIZ_VIEW * (VIZ_PX // 2)).astype(int)
+    for i in range(RACELINE_N):
+        j = (i + 1) % RACELINE_N
+        col = _speed_bgr(0.5 * (RACELINE_V[i] + RACELINE_V[j]))
+        cv2.line(img, (int(sx[i]), int(sy[i])), (int(sx[j]), int(sy[j])), col, 2)
+
+    # --- 2. LIDAR rays: what the car currently "sees" -----------------------
+    if VIZ_SHOW_LIDAR and st['scan'] is not None:
+        scan = st['scan']
+        n = len(scan)
+        ray_idx = np.arange(n)
+        finite = np.isfinite(scan)
+        r = np.clip(np.where(finite, scan, VIZ_MAX_RANGE), 0.0, VIZ_MAX_RANGE)
+        ray_ang = LIDAR_ANGLE_SIGN * np.deg2rad((ray_idx - (n - 1) / 2.0) * DEG_PER_RAY)
+        bearing = YAW_SIGN * to_heading_rad(st['yaw']) + ray_ang
+        good = finite & (r >= MIN_HIT_RANGE) & (r <= VIZ_MAX_RANGE)
+        for hx, hy in zip(mx + r[good] * np.cos(bearing[good]),
+                          my + r[good] * np.sin(bearing[good])):
+            px, py = to_px(hx, hy)
+            cv2.line(img, (cx, cy), (px, py), (0, 170, 0), 1)
+
+    # --- 2b. Driven-path trail: where the car HAS been. Drawn AFTER the LIDAR
+    #         rays so it stays visible. Overlaid on the raceline, the gap
+    #         between the magenta trail and the colored line IS the tracking
+    #         disparity you're looking for. -----------------------------------
+    if st.get('trail'):
+        pts = np.array([to_px(wx, wy) for wx, wy in st['trail']], np.int32)
+        if len(pts) > 1:
+            cv2.polylines(img, [pts], False, (255, 0, 255), 2)
+
+    # --- 3. Car marker + heading arrow -------------------------------------
+    cv2.circle(img, (cx, cy), 8, (0, 0, 255), -1)
+    heading = YAW_SIGN * to_heading_rad(st['yaw'])
+    ax, ay = to_px(mx + 1.2 * math.cos(heading), my + 1.2 * math.sin(heading))
+    cv2.arrowedLine(img, (cx, cy), (ax, ay), (255, 255, 255), 2, tipLength=0.35)
+
+    # --- 4. Nearest point (green) + lookahead target (orange) + aim line ----
+    if st['nearest_i'] is not None:
+        px, py = to_px(RACELINE_X[st['nearest_i']], RACELINE_Y[st['nearest_i']])
+        cv2.circle(img, (px, py), 6, (0, 255, 0), -1)
+    if st['target_i'] is not None:
+        px, py = to_px(RACELINE_X[st['target_i']], RACELINE_Y[st['target_i']])
+        cv2.line(img, (cx, cy), (px, py), (0, 165, 255), 2)
+        cv2.circle(img, (px, py), 7, (0, 165, 255), -1)
+
+    # --- 5. HUD: mode, steering, throttle, target speed, nearest index ------
+    v_txt = (f'V_TARGET {RACELINE_V[st["target_i"]]:.2f} m/s'
+             if st['target_i'] is not None else 'V_TARGET --')
+    n_txt = (f'NEAREST {st["nearest_i"]}' if st['nearest_i'] is not None
+             else 'NEAREST --')
+    # Position error (cross-track) and speed error (target - actual).
+    cte_txt = (f'POS_ERR {st["cte"]:.3f} m' if st.get('cte') is not None
+               else 'POS_ERR --')
+    vact_txt = f'V_ACT {st["v_act"]:.2f} m/s' if 'v_act' in st else 'V_ACT --'
+    verr_txt = (f'V_ERR {st["v_err"]:+.2f} m/s' if st.get('v_err') is not None
+                else 'V_ERR --')
+    mode_txt = 'MODE: AVOID (gap)' if st['avoiding'] else 'MODE: PURSUIT'
+    hud_lines = [mode_txt,
+                 f'STEER {st["steering"]:+.2f}   THROTTLE {st["throttle"]:.2f}',
+                 cte_txt,
+                 vact_txt + '   ' + verr_txt,
+                 v_txt, n_txt]
+    overlay = img.copy()
+    cv2.rectangle(overlay, (8, 8), (360, 8 + 26 * len(hud_lines)), (0, 0, 0), -1)
+    img = cv2.addWeighted(overlay, 0.55, img, 0.45, 0)
+    for k, line in enumerate(hud_lines):
+        cv2.putText(img, line, (16, 30 + 24 * k), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # --- 6. Speed colorbar (bottom-left) ------------------------------------
+    if _VIZ_CMAP is not None:
+        grad = np.repeat(_VIZ_CMAP[None, :, :], 14, axis=0)
+        img[VIZ_PX - 44:VIZ_PX - 30, 10:266] = grad
+        cv2.putText(img, f'{_RACELINE_VMIN:.1f}', (10, VIZ_PX - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, f'{_RACELINE_VMAX:.1f} m/s (slow -> fast)',
+                    (150, VIZ_PX - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+
+    return img
+
+
+def viz_mainloop():
+    """Own the MAIN thread and show the live window (macOS requires any GUI on
+    the main thread - that is the whole reason this exists). The wsgi server
+    runs in a background thread, so this loop never blocks driving. It only
+    reads the LATEST snapshot, so stale frames are dropped automatically."""
+    if cv2 is None or not hasattr(cv2, 'imshow'):
+        print('[VIZ] OpenCV GUI unavailable -> live window disabled')
+        return
+    try:
+        cv2.namedWindow(VIZ_WINDOW, cv2.WINDOW_AUTOSIZE)
+    except cv2.error as exc:
+        print(f'[VIZ] could not open a window -> live window disabled ({exc})')
+        return
+    print(f'[VIZ] live window "{VIZ_WINDOW}" '
+          '(Esc/q or close the window to hide it; the car keeps driving)')
+    wait_ms = max(1, int(1000.0 / VIZ_FPS))
+    shown = False
+    while True:
+        with _viz_lock:
+            st = _viz_state
+        if st:
+            try:
+                frame = render_frame(st)
+                if shown and cv2.getWindowProperty(
+                        VIZ_WINDOW, cv2.WND_PROP_VISIBLE) < 0:
+                    break                       # user closed the window
+                cv2.imshow(VIZ_WINDOW, frame)
+                shown = True
+            except cv2.error:
+                break                           # window closed / display gone
+            except Exception as exc:
+                print('[VIZ] render error (ignored):', exc)
+        key = cv2.waitKey(wait_ms) & 0xFF
+        if key in (27, ord('q'), ord('Q')):
+            break
+    print('[VIZ] window closed -> car keeps driving without the window')
+
+
+def run_server():
+    """Serve the AutoDRIVE socket.io bridge. Runs in a background thread when
+    the visualization is enabled (so the GUI can own the main thread), or in
+    the main thread when it is disabled."""
+    wsgi_app = socketio.Middleware(sio, app)
+    eventlet.wsgi.server(eventlet.listen(('', 4567)), wsgi_app)
+
 
 if __name__ == '__main__':
     threading.Thread(target=mapping_worker, daemon=True).start()
-    app = socketio.Middleware(sio, app)
-    eventlet.wsgi.server(eventlet.listen(('', 4567)), app)
+    if VIZ_ENABLED:
+        # macOS: any GUI window must live on the MAIN thread, so the socket
+        # server moves to a background thread and the visualization owns the
+        # main thread. Closing the window only stops the viz - the car keeps
+        # driving, and the main thread idles to keep the process alive.
+        threading.Thread(target=run_server, daemon=True).start()
+        viz_mainloop()
+        print('[VIZ] visualization stopped; the car keeps driving (Ctrl-C to exit)')
+        while True:
+            time.sleep(3600)
+    else:
+        run_server()
