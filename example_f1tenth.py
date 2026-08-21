@@ -158,7 +158,7 @@ USE_STEER_PID = True       # True = PID on bearing error (recommended);
                            #   False = the old proportional law
                            #   (STEER_GAIN * sin(err)). Tune either via
                            #   tune_pids.py (straight + circle).
-STEER_KP = 2.4            # steering per radian of bearing error
+STEER_KP = 2.0            # steering per radian of bearing error
 STEER_KI = 0.0            # KEEP AT 0.0 for pure pursuit. Counterintuitively,
                           #   the integral HURTS corner tracking: it drives the
                           #   bearing error to zero, which makes the car point
