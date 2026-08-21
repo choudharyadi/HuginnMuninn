@@ -104,6 +104,16 @@ MAP_Y_IDX        = 1
 YAW_IDX          = 2
 YAW_SIGN         = 1.0   # flip to -1 ONLY if the map comes out mirrored
 LIDAR_ANGLE_SIGN = 1.0   # flip to -1 ONLY if the map comes out mirrored
+# Set True ONLY if your AutoDRIVE fork emits euler angles in DEGREES. The
+# current build emits radians (IMU.cs multiplies Unity degrees by pi/180);
+# the old auto-detect by magnitude broke the moment the accumulating yaw
+# passed 2*pi (see to_heading_rad).
+YAW_IS_DEGREES   = False
+
+# Last raw yaw seen by to_heading_rad, used to unwrap continuously so it
+# works whether the sim emits wrapped yaw in [0, 2*pi) or an accumulating
+# angle. Initialized lazily on the first call.
+_yaw_prev = {'raw': None}
 
 # --------------------------------------------------------------------------
 # Raceline-following (pure pursuit) tuning knobs
@@ -114,11 +124,65 @@ USE_RACELINE = True
 
 RACELINE_PATH = 'my_track copy 6.raceline'   # CSV columns: x_m, y_m, vx_mps, psi_rad
 
-LOOKAHEAD      = 0.7   # meters ahead of the nearest point to aim at
+# Speed-scaled lookahead: LOOKAHEAD_BASE at standstill, growing by
+# LOOKAHEAD_GAIN * |v| with speed. A longer lookahead at speed is what stops
+# the aiming point from jumping around between path points -- that jump was
+# a big source of the steering oscillation -- and it lets the car carry more
+# speed through corners instead of sawing at the wheel.
+LOOKAHEAD_BASE = 0.4    # meters ahead of the nearest point at low speed
+LOOKAHEAD_GAIN = 0.15   # extra meters of lookahead per m/s of speed
 STEER_GAIN     = 2.0   # pure-pursuit steering gain (higher = turn harder)
-V_MAX          = 12   # car's TRUE top speed (m/s) at full throttle
+V_MAX          = 4.92  # car's TRUE top speed (m/s) at full throttle. The
+                       # raceline's fastest section is 4.92, so a 4.92 target
+                       # must command FULL throttle. (It was 12 - which capped
+                       # throttle at 41% and is why the speed never caught up.)
 RACELINE_MAX_DIST = 6.0  # fall back to gap if nearest line point is farther
 STATUS_INTERVAL   = 0.5  # seconds between [PURSUIT] status prints
+
+# Speed control: feedforward + PI feedback. The old open-loop throttle
+# (target / V_MAX) can never actually reach the target, because the throttle-\
+# >speed relationship is nonlinear and unknown (drag, friction, response lag)
+# so the car always settles BELOW target. The integral term removes that
+# steady-state error; the feedforward term keeps the response quick.
+SPEED_KP = 0.20   # throttle per m/s of speed error (feedback strength)
+SPEED_KI = 0.10   # integral gain: slowly eats away the remaining error
+SPEED_FF = 1.0    # feedforward weight (1.0 = keep the target/V_MAX term)
+_speed_pid = {'i': 0.0}
+
+# Steering (heading) control - closes the loop on the bearing error to the
+# lookahead point, like the speed PI closes the speed loop. The old
+# proportional law (STEER_GAIN * sin(err)) had only P: no damping (that's the
+# wiggle you saw). Tuned offline with tune_pids.py (straight step response +
+# circle), which validated KP=2.0 / KD=0.3 / KI=0.0 on BOTH tracks.
+USE_STEER_PID = True       # True = PID on bearing error (recommended);
+                           #   False = the old proportional law
+                           #   (STEER_GAIN * sin(err)). Tune either via
+                           #   tune_pids.py (straight + circle).
+STEER_KP = 2.4            # steering per radian of bearing error
+STEER_KI = 0.0            # KEEP AT 0.0 for pure pursuit. Counterintuitively,
+                          #   the integral HURTS corner tracking: it drives the
+                          #   bearing error to zero, which makes the car point
+                          #   straight at the lookahead target and follow a
+                          #   chord ~Ld^2/(2R) inside the curve (tune_pids.py's
+                          #   circle test measured 0.15 m offset with KI>0 vs
+                          #   0.02 m with KI=0). P+D tracks the line tighter.
+STEER_KD = 0           # damps oscillation (steering per rad/s of bearing-
+                          #   error change; ~0 on curves, so it does not
+                          #   fight the cornering)
+STEER_I_CLAMP = 0.5       # anti-windup on the integral accumulator
+STEER_I_GATE = 0.35       # only integrate while |err| is under this (rad).
+STEER_I_RESET = 0.05      # reset the integral only on sign changes BIGGER than
+                          #   this (rad). Keeps the startup anti-windup, but lets
+                          #   the trim survive tiny steady-state dither around 0.
+                          #   During the big startup misalignment the integral
+                          #   would wind up, then overshoot when the car
+                          #   reaches the line -- that is the start wiggle.
+STEER_RATE_LIMIT = 5.0    # max steering change per second (units/s). The
+                          #   hard stop on startup "flapping": the command
+                          #   physically cannot slam +/-1 tick-to-tick.
+_steer_pid = {'i': 0.0, 'prev_err': None, 'prev_t': None, 'd': 0.0,
+              'prev_heading': None, 'err_sign': 0.0, 'prev_cmd': 0.0}
+# prev_heading is kept only for the init guard; D now uses prev_err.
 
 # NOTE: YAW_SIGN (defined just above) is SHARED. It flips the sign of the
 # car's heading, so one flag fixes BOTH the map and the pursuit steering if
@@ -138,7 +202,9 @@ VIZ_TRAIL_PTS  = 300        # how many recent car positions to draw as a trail
 VIZ_WINDOW     = 'AutoDRIVE - Live Control'
 
 # Slow-then-fast mapping phase
-MAP_LAPS            = 2   # laps at slow speed to build the map, then race
+MAP_LAPS            = 12    # slow mapping laps BEFORE racing. 0 = race at
+                            # full speed immediately (you already have the
+                            # map). Set to 2-3 if you want to re-build it.
 LOOP_ENTER_RADIUS   = 0.5 # m from start = "crossed the start line"
 LOOP_EXIT_RADIUS    = 1.2 # m from start = "left the start area"
 SLOW_THROTTLE_SCALE = 0.45
@@ -146,16 +212,30 @@ SLOW_THROTTLE_FLOOR = 0.08
 
 
 def to_heading_rad(yaw):
-    """Return the IMU yaw as radians.
+    """Return the IMU yaw as radians in (-pi, pi].
 
-    AutoDRIVE emits euler angles in RADIANS, but a few older builds/forks emit
-    degrees. Radians live in [-2*pi, 2*pi] while degrees reach +/-360, so we
-    convert only when the value is too big to possibly be radians.
+    Robust to BOTH conventions the simulator can emit:
+      * wrapped yaw in [0, 2*pi)   (Unity eulerAngles * pi/180)
+      * a continuously-accumulating angle (some forks never wrap it)
+    Each call, the raw value is "unwrapped" next to the previous reading by
+    adding/subtracting 2*pi so the sequence stays continuous, then wrapped to
+    (-pi, pi]. The old magnitude heuristic (|yaw| > 2*pi + 0.5 means degrees)
+    broke the moment the accumulating yaw passed 2*pi after one lap - the
+    heading snapped to ~0.1 rad, steering slammed, and the car drove off the
+    line. tune_pids.py's circle test caught exactly that.
     """
     yaw = float(yaw)
-    if abs(yaw) > math.tau + 0.5:
+    if YAW_IS_DEGREES:
         yaw = math.radians(yaw)
-    return yaw
+    prev = _yaw_prev['raw']
+    if prev is not None:
+        # bring yaw next to prev (same angle modulo 2*pi)
+        while yaw - prev > math.pi:
+            yaw -= 2.0 * math.pi
+        while yaw - prev < -math.pi:
+            yaw += 2.0 * math.pi
+    _yaw_prev['raw'] = yaw          # keep the continuous value for unwrapping
+    return wrap_angle(yaw)          # but hand the controller (-pi, pi]
 
 
 # --------------------------------------------------------------------------
@@ -224,9 +304,100 @@ def follow_gap_control(safe):
     return steering, throttle
 
 
-def pursuit_control(x, y, yaw):
+def speed_to_throttle(v_target, v_act):
+    """Throttle (0..1) that drives the car toward v_target.
+
+    throttle = feedforward + P*err + I*err, clipped to [0, 1]. The integral
+    term (with clamped anti-windup) is what makes the car actually REACH the
+    target speed instead of asymptoting below it.
+    """
+    err = v_target - v_act
+    # Anti-windup: clamp the accumulator so a long stretch below target
+    # doesn't leave the integral stuck high when the target drops again.
+    _speed_pid['i'] = np.clip(_speed_pid['i'] + SPEED_KI * err, -0.4, 0.4)
+    ff = SPEED_FF * v_target / V_MAX
+    return float(np.clip(ff + SPEED_KP * err + _speed_pid['i'], 0.0, 1.0))
+
+
+def wrap_angle(a):
+    """Wrap any angle to the range (-pi, pi]."""
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def steer_pid(angle_to_target, heading):
+    """Steering (-1..1) from a PID on the bearing error to the lookahead point.
+
+    err > 0 means the target is left of the heading -> positive steering turns
+    left (matches the old sin() law). Three things stop the startup
+    oscillation:
+
+    * D acts on the CHANGE IN BEARING ERROR, low-passed. On a curved path the
+      error is roughly CONSTANT once settled, so D ~ 0 there and it never
+      fights the cornering. (D on the heading itself would see the car's
+      constant cornering rotation as something to damp and subtract a steady
+      bias on every curve - the circle test in tune_pids.py caught exactly
+      that.) The low-pass also smears the small jumps the aim point makes
+      when it hops between path points.
+    * The integral only accumulates while |err| is small (STEER_I_GATE) and
+      resets to zero whenever the error changes sign. That stops it winding up
+      during the initial big misalignment and then overshooting when the car
+      reaches the line.
+    * The output is rate-limited (STEER_RATE_LIMIT per second), so the wheel
+      cannot slam +/-1 back and forth tick-to-tick at start.
+    """
+    err = wrap_angle(angle_to_target - heading)
+    now = time.time()
+    dt = now - _steer_pid['prev_t'] if _steer_pid['prev_t'] else 0.05
+    _steer_pid['prev_t'] = now
+
+    if _steer_pid['prev_heading'] is None:
+        _steer_pid['prev_heading'] = heading
+        _steer_pid['prev_err'] = err
+        _steer_pid['err_sign'] = math.copysign(1.0, err) if err else 1.0
+        return 0.0
+
+    # D: damp how fast the bearing ERROR is changing (low-passed). Positive
+    # error growth means the car is drifting off -> add damping. Near zero in
+    # steady state on any constant-curvature section, so it does not bias
+    # cornering (see the docstring).
+    deriv = wrap_angle(err - _steer_pid['prev_err']) / max(dt, 1e-3)
+    _steer_pid['d'] = 0.6 * _steer_pid['d'] + 0.4 * deriv
+    _steer_pid['prev_err'] = err
+    _steer_pid['prev_heading'] = heading
+
+    # I: only while the error is small, and reset on SIGNIFICANT sign changes
+    # (anti-windup for the startup transient). The reset deliberately does NOT
+    # fire on tiny steady-state dither: once the integral has trimmed the error
+    # to ~0 on a curve, the error crosses zero tick-to-tick - resetting there
+    # would wipe the trim and the car would sit offset all the way around
+    # (tune_pids.py's circle test caught that: cte never dropped below ~7 cm
+    # no matter the KI).
+    if err * _steer_pid['err_sign'] < 0.0 and abs(err) > STEER_I_RESET:
+        _steer_pid['i'] = 0.0
+    if err != 0.0:
+        _steer_pid['err_sign'] = math.copysign(1.0, err)
+    if abs(err) < STEER_I_GATE:
+        _steer_pid['i'] = np.clip(_steer_pid['i'] + STEER_KI * err * dt,
+                                  -STEER_I_CLAMP, STEER_I_CLAMP)
+
+    cmd = STEER_KP * err + _steer_pid['i'] + STEER_KD * _steer_pid['d']
+
+    # Rate limit: the command can only move STEER_RATE_LIMIT units per second.
+    max_delta = STEER_RATE_LIMIT * dt
+    prev = _steer_pid['prev_cmd']
+    cmd = float(np.clip(cmd, prev - max_delta, prev + max_delta))
+    _steer_pid['prev_cmd'] = cmd
+    return float(np.clip(cmd, -1.0, 1.0))
+
+
+def pursuit_control(x, y, yaw, v_act):
     """Pure pursuit: steer toward a point LOOKAHEAD meters down the raceline
     and set the throttle from that point's target speed."""
+    # Speed-scaled lookahead: longer at speed so the aim point does not jump
+    # between path points (that jump was a main source of the oscillation at
+    # speed). The global is read by raceline_lookahead_index().
+    global LOOKAHEAD
+    LOOKAHEAD = LOOKAHEAD_BASE + LOOKAHEAD_GAIN * abs(v_act)
     nearest_i, _ = nearest_raceline_point(x, y)
     target_i = raceline_lookahead_index(nearest_i)
 
@@ -238,14 +409,17 @@ def pursuit_control(x, y, yaw):
     # Car heading (radians), with the shared sign-correction flag applied.
     heading = YAW_SIGN * to_heading_rad(yaw)
 
-    # sin(bearing error) > 0 when the target is left of the heading, < 0 when
-    # it is right -> positive steering turns the car left, negative turns right.
-    steering = float(np.clip(STEER_GAIN * math.sin(angle_to_target - heading),
-                             -1.0, 1.0))
+    # Steering: PID on the bearing error (default) or the original
+    # proportional law (flip USE_STEER_PID to False to compare).
+    if USE_STEER_PID:
+        steering = steer_pid(angle_to_target, heading)
+    else:
+        steering = float(np.clip(STEER_GAIN * math.sin(angle_to_target - heading),
+                                 -1.0, 1.0))
 
-    # OPEN-LOOP throttle: scale the raceline's target speed by the car's top
-    # speed. Replace with a PID on actual speed later if velocity is exposed.
-    throttle = float(np.clip(RACELINE_V[target_i] / V_MAX, 0.0, 1.0))
+    # Speed control: feedforward + PI on the speed error. v_act is the
+    # estimated actual speed from estimate_speed() in bridge().
+    throttle = speed_to_throttle(RACELINE_V[target_i], v_act)
 
     return steering, throttle, target_i
 
@@ -296,7 +470,7 @@ _viz_trail = collections.deque(maxlen=VIZ_TRAIL_PTS)
 
 
 def viz_publish(mx, my, yaw, steering, throttle, nearest_i, target_i, avoiding,
-                scan, cte, v_act, v_err):
+                scan, cte, v_act, v_err, lap):
     """Called from bridge() - one dict assignment under a lock, so it can
     never delay the driving loop. Also appends the car position to the
     driven-path trail."""
@@ -305,7 +479,7 @@ def viz_publish(mx, my, yaw, steering, throttle, nearest_i, target_i, avoiding,
     snapshot = dict(mx=mx, my=my, yaw=yaw, steering=steering, throttle=throttle,
                     nearest_i=nearest_i, target_i=target_i, avoiding=avoiding,
                     scan=scan, cte=cte, v_act=v_act, v_err=v_err,
-                    trail=list(_viz_trail))
+                    trail=list(_viz_trail), lap=lap)
     with _viz_lock:
         _viz_state = snapshot
 
@@ -605,7 +779,7 @@ def bridge(sid, data):
                 if _pursuit_state['was_fallback']:
                     _pursuit_state['was_fallback'] = False
                     print('[PURSUIT] reacquired the raceline')
-                steering, throttle, target_i = pursuit_control(mx, my, yaw)
+                steering, throttle, target_i = pursuit_control(mx, my, yaw, v_act)
                 v_err = RACELINE_V[target_i] - v_act
                 print_pursuit_status(nearest_i, target_i, steering, throttle,
                                      cte, v_act, v_err)
@@ -647,7 +821,8 @@ def bridge(sid, data):
         #    One dict assignment under a lock - it can never delay driving.
         if VIZ_ENABLED:
             viz_publish(mx, my, yaw, steering, throttle, nearest_i, target_i,
-                        _avoid_state['avoiding'], scan.copy(), cte, v_act, v_err)
+                        _avoid_state['avoiding'], scan.copy(), cte, v_act, v_err,
+                        lap)
 
 
 # --------------------------------------------------------------------------
@@ -740,6 +915,10 @@ def render_frame(st):
     verr_txt = (f'V_ERR {st["v_err"]:+.2f} m/s' if st.get('v_err') is not None
                 else 'V_ERR --')
     mode_txt = 'MODE: AVOID (gap)' if st['avoiding'] else 'MODE: PURSUIT'
+    # During the slow mapping laps the throttle is capped on purpose, which
+    # makes V_ERR high BY DESIGN - show it so it's not mistaken for a bug.
+    if not st['avoiding'] and st.get('lap') is not None and st['lap'] < MAP_LAPS:
+        mode_txt += f'  SLOW LAP {st["lap"]}/{MAP_LAPS}'
     hud_lines = [mode_txt,
                  f'STEER {st["steering"]:+.2f}   THROTTLE {st["throttle"]:.2f}',
                  cte_txt,
