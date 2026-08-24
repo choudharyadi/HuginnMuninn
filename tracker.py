@@ -33,11 +33,11 @@ YAW_SIGN       = 1.0                           # +1 or -1 if steering mirrors
 
 LA_BASE   = 0.3      # lookahead at standstill (m)
 LA_GAIN   = 0.45     # + m of lookahead per m/s of speed
-LA_V_DIST = 2.5      # corner preview: look this far ahead for min speed (m)
+LA_V_DIST = 3.0                # now measured from the car
 
 V_MAX     = 4.92     # top speed at full throttle (m/s)
-SPD_KP    = 0.40     # speed P gain
-SPD_KI    = 0.10     # speed I gain (trim the steady-state error)
+SPD_KP    = 0.30     # speed P gain
+SPD_KI    = 0.12     # speed I gain (trim the steady-state error)
 SPD_FF    = 1.0      # feedforward weight
 
 STEER_KP  = 1.8      # steering per rad of bearing error (pure pursuit)
@@ -61,10 +61,15 @@ def heading_rad(raw):
 
 # ── Load raceline ─────────────────────────────────────────────────────────
 data = np.loadtxt(RACELINE_PATH, delimiter=',', ndmin=2)
+
 RX, RY, RV = data[:, 0], data[:, 1], data[:, 2]
 if REVERSE:
     RX, RY, RV = RX[::-1], RY[::-1], RV[::-1]
+RV = np.clip(RV, 4.0, V_MAX)   # 1.0 = slowest you'll ever ask for
 RN = len(RX)
+seg = np.hypot(np.diff(RX, append=RX[0]), np.diff(RY, append=RY[0]))
+THEO = float(np.sum(seg / np.maximum(RV, 0.2)))   # seconds, lower bound
+print(f'[TRACKER] theoretical best lap ≈ {THEO:.2f}s')
 print(f'[TRACKER] {RN} points, speed range {RV.min():.2f}–{RV.max():.2f} m/s')
 
 # ── Helpers ───────────────────────────────────────────────────────────────
@@ -95,7 +100,7 @@ def speed_to_throttle(v_tgt, v_act):
     return float(np.clip(ff + SPD_KP * err + _spd_i, -1.0, 1.0))
 
 # ── Speed estimator (position delta, low-passed) ──────────────────────────
-ALPHA = 0.6
+ALPHA = 0.15
 _se = {'t': None, 'v': 0.0, 'px': 0.0, 'py': 0.0}
 
 def estimate_speed(x, y):
@@ -168,7 +173,7 @@ def my_controller(x, y, yaw):
                          math.cos(bearing - heading))   # wrapped
     steering = float(np.clip( STEER_KP * math.atan(2.0 * L * math.sin(err) / max(lookahead, 0.3)),-1.0, 1.0))
     # ── Speed with corner preview ─────────────────────────────────────
-    v_tgt   = preview_speed(ti, RV[ti])
+    v_tgt = preview_speed(ni, RV[ni])   # was preview_speed(ti, RV[ti])
     throttle = speed_to_throttle(v_tgt, v_act)
 
     # ── Print once per second ─────────────────────────────────────────
