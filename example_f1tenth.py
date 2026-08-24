@@ -130,9 +130,11 @@ RACELINE_PATH = 'my_track copy 6.raceline'   # CSV columns: x_m, y_m, vx_mps, ps
 # a big source of the steering oscillation -- and it lets the car carry more
 # speed through corners instead of sawing at the wheel.
 LOOKAHEAD_BASE = 0.4    # meters ahead of the nearest point at low speed
-LOOKAHEAD_GAIN = 0.15   # extra meters of lookahead per m/s of speed
-STEER_GAIN     = 2.0   # pure-pursuit steering gain (higher = turn harder)
-V_MAX          = 4.92  # car's TRUE top speed (m/s) at full throttle. The
+LOOKAHEAD_GAIN = 0.35   # extra meters of lookahead per m/s of speed
+                          # (raised from 0.15 so the aim point moves farther
+                          #  ahead at speed, cutting less, oscillating less)
+STEER_GAIN     = 3.0   # pure-pursuit steering gain (higher = turn harder)
+V_MAX          = 3.5  # car's TRUE top speed (m/s) at full throttle. The
                        # raceline's fastest section is 4.92, so a 4.92 target
                        # must command FULL throttle. (It was 12 - which capped
                        # throttle at 41% and is why the speed never caught up.)
@@ -144,9 +146,14 @@ STATUS_INTERVAL   = 0.5  # seconds between [PURSUIT] status prints
 # >speed relationship is nonlinear and unknown (drag, friction, response lag)
 # so the car always settles BELOW target. The integral term removes that
 # steady-state error; the feedforward term keeps the response quick.
-SPEED_KP = 0.20   # throttle per m/s of speed error (feedback strength)
+SPEED_KP = 0.80   # throttle per m/s of speed error (feedback strength)
 SPEED_KI = 0.10   # integral gain: slowly eats away the remaining error
 SPEED_FF = 1.0    # feedforward weight (1.0 = keep the target/V_MAX term)
+# Corner preview: look this far ahead of the current target point (meters)
+# for the slowest upcoming speed. Feeds that minimum into the speed
+# controller EARLY, so the car brakes before the corner instead of reacting
+# to a speed error that builds only after it's already in the turn.
+LOOKAHEAD_V_DIST = 1.0  # meters to look ahead for the speed preview
 _speed_pid = {'i': 0.0}
 
 # Steering (heading) control - closes the loop on the bearing error to the
@@ -158,7 +165,7 @@ USE_STEER_PID = True       # True = PID on bearing error (recommended);
                            #   False = the old proportional law
                            #   (STEER_GAIN * sin(err)). Tune either via
                            #   tune_pids.py (straight + circle).
-STEER_KP = 2.0            # steering per radian of bearing error
+STEER_KP = 2.5            # steering per radian of bearing error
 STEER_KI = 0.0            # KEEP AT 0.0 for pure pursuit. Counterintuitively,
                           #   the integral HURTS corner tracking: it drives the
                           #   bearing error to zero, which makes the car point
@@ -166,7 +173,7 @@ STEER_KI = 0.0            # KEEP AT 0.0 for pure pursuit. Counterintuitively,
                           #   chord ~Ld^2/(2R) inside the curve (tune_pids.py's
                           #   circle test measured 0.15 m offset with KI>0 vs
                           #   0.02 m with KI=0). P+D tracks the line tighter.
-STEER_KD = 0           # damps oscillation (steering per rad/s of bearing-
+STEER_KD = 0.6           # damps oscillation (steering per rad/s of bearing-
                           #   error change; ~0 on curves, so it does not
                           #   fight the cornering)
 STEER_I_CLAMP = 0.5       # anti-windup on the integral accumulator
@@ -202,12 +209,12 @@ VIZ_TRAIL_PTS  = 300        # how many recent car positions to draw as a trail
 VIZ_WINDOW     = 'AutoDRIVE - Live Control'
 
 # Slow-then-fast mapping phase
-MAP_LAPS            = 12    # slow mapping laps BEFORE racing. 0 = race at
+MAP_LAPS            = 0    # slow mapping laps BEFORE racing. 0 = race at
                             # full speed immediately (you already have the
                             # map). Set to 2-3 if you want to re-build it.
 LOOP_ENTER_RADIUS   = 0.5 # m from start = "crossed the start line"
 LOOP_EXIT_RADIUS    = 1.2 # m from start = "left the start area"
-SLOW_THROTTLE_SCALE = 0.45
+SLOW_THROTTLE_SCALE = 0.55
 SLOW_THROTTLE_FLOOR = 0.08
 
 
@@ -305,18 +312,24 @@ def follow_gap_control(safe):
 
 
 def speed_to_throttle(v_target, v_act):
-    """Throttle (0..1) that drives the car toward v_target.
+    """Throttle [-1..1] that drives the car toward v_target.
 
-    throttle = feedforward + P*err + I*err, clipped to [0, 1]. The integral
-    term (with clamped anti-windup) is what makes the car actually REACH the
-    target speed instead of asymptoting below it.
+    throttle = feedforward + P*err + I*err, clipped to [-1, 1]. Positive
+    accelerates; negative brakes (AutoDRIVE VESC profile). The integral term
+    (with clamped anti-windup) is what makes the car actually REACH the
+    target speed instead of asymptoting below it, and braking lets it slow
+    down actively rather than coasting into corners.
     """
     err = v_target - v_act
     # Anti-windup: clamp the accumulator so a long stretch below target
     # doesn't leave the integral stuck high when the target drops again.
     _speed_pid['i'] = np.clip(_speed_pid['i'] + SPEED_KI * err, -0.4, 0.4)
     ff = SPEED_FF * v_target / V_MAX
-    return float(np.clip(ff + SPEED_KP * err + _speed_pid['i'], 0.0, 1.0))
+    # Negative output = brake (AutoDRIVE's VESC profile accepts [-1, 1]
+    # throttle, negative meaning braking/reverse). Clipped to [-1, 1] so
+    # the controller can actively decelerate when it arrives at a corner
+    # above the target speed.
+    return float(np.clip(ff + SPEED_KP * err + _speed_pid['i'], -1.0, 1.0))
 
 
 def wrap_angle(a):
@@ -417,9 +430,24 @@ def pursuit_control(x, y, yaw, v_act):
         steering = float(np.clip(STEER_GAIN * math.sin(angle_to_target - heading),
                                  -1.0, 1.0))
 
-    # Speed control: feedforward + PI on the speed error. v_act is the
-    # estimated actual speed from estimate_speed() in bridge().
-    throttle = speed_to_throttle(RACELINE_V[target_i], v_act)
+    # Speed control: feedforward + PI on the speed error, with corner
+    # preview so the car starts braking BEFORE it enters a slow section.
+    # Walk LOOKAHEAD_V_DIST meters ahead of the target index and take the
+    # minimum speed in that window as the effective target when it is lower
+    # than the current point's speed (early slowdown). When the window is
+    # faster, use the current point's speed (don't speed up early).
+    v_tgt = RACELINE_V[target_i]
+    preview_i = target_i
+    preview_dist = 0.0
+    for _ in range(RACELINE_N):
+        nxt = (preview_i + 1) % RACELINE_N
+        preview_dist += math.hypot(RACELINE_X[nxt] - RACELINE_X[preview_i],
+                                   RACELINE_Y[nxt] - RACELINE_Y[preview_i])
+        preview_i = nxt
+        v_tgt = min(v_tgt, RACELINE_V[preview_i])
+        if preview_dist >= LOOKAHEAD_V_DIST:
+            break
+    throttle = speed_to_throttle(v_tgt, v_act)
 
     return steering, throttle, target_i
 
@@ -437,7 +465,10 @@ _avoid_state = {'avoiding': False}   # True when driving with follow-the-gap
 # finite-differencing the (drift-free) IPS position each tick, then low-pass
 # filtering it. SPEED_ALPHA = 1.0 -> raw difference (noisy); lower = smoother
 # but laggier.
-SPEED_ALPHA = 0.3
+# Compromise: 1.0 = raw delta (noisy but instant), 0.0 = frozen.
+# 0.6 cuts most noise while responding fast enough that the speed PID
+# does not lag the car's actual speed by more than 1–2 ticks at 50 Hz.
+SPEED_ALPHA = 0.8
 _speed_est = {'t': None, 'v': 0.0, 'px': 0.0, 'py': 0.0}
 
 
@@ -664,11 +695,17 @@ def update_lap_counter(mx, my):
 
 
 def apply_phase_throttle(throttle, lap):
-    """Scale the controller's throttle down during mapping laps, then race."""
+    """Scale the controller's throttle down during mapping laps, then race.
+
+    During mapping (lap < MAP_LAPS): throttle is scaled and floored positive
+    so the car never brakes — steady slow driving for map building.
+    During racing (lap >= MAP_LAPS): throttle passes through AS-IS, including
+    negative values for braking — the car can actively slow into corners.
+    """
     if lap < MAP_LAPS:
         t = throttle * SLOW_THROTTLE_SCALE
-        return max(t, SLOW_THROTTLE_FLOOR)
-    return throttle
+        return max(t, SLOW_THROTTLE_FLOOR)   # mapping: never brake, keep slow-and-steady
+    return throttle  # racing: let negative (brake) values through unchanged
 
 
 def update_map(scan, mx, my, yaw):
